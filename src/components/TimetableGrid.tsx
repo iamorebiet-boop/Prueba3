@@ -261,11 +261,11 @@ export function TimetableGrid({
       <div className="print-only hidden mb-2 pb-1.5 border-b border-slate-400">
         <div className="flex items-baseline justify-between gap-4">
           <div>
-            <h2 className="text-sm font-bold text-slate-900">
+            <h2 className="print-sheet-title font-bold text-slate-900">
               {SCHOOL_INFO.university} · {SCHOOL_INFO.name} (Centro{' '}
               {SCHOOL_INFO.centerCode}) — {grid.title}
             </h2>
-            <p className="text-[10px] text-slate-600">
+            <p className="print-sheet-subtitle text-slate-600">
               {grid.subtitle} · {grid.rooms.length}{' '}
               {grid.isSpecial ? 'espacios' : 'aulas'} · Fuente: ehu.webuntis.com
               {normalizedSubject.length > 0 &&
@@ -274,7 +274,7 @@ export function TimetableGrid({
                 ` · Profesorado: ${teacherQuery.trim()}`}
             </p>
           </div>
-          <div className="text-right font-mono tabular-nums text-xs font-semibold text-slate-900">
+          <div className="print-sheet-title text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
             {webUntisDateHeader}
           </div>
         </div>
@@ -869,7 +869,7 @@ export function TimetableGrid({
                           )
                         }
                         title={tooltipTitle}
-                        className={`h-[28px] border-b border-r last:border-r-0 p-0 cursor-pointer transition-colors ${cellColorClass} ${
+                        className={`print-slot-cell h-[28px] border-b border-r last:border-r-0 p-0 cursor-pointer transition-colors ${cellColorClass} ${
                           isSelected
                             ? 'ring-2 ring-inset ring-slate-950 relative z-[1]'
                             : ''

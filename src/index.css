@@ -6,11 +6,24 @@
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
+:root {
+  --print-font-family: "Public Sans", ui-sans-serif, system-ui, sans-serif;
+  --print-font-size: 9.5pt;
+  --print-time-size: 8.5pt;
+  --print-title-size: 12.5pt;
+  --print-subtitle-size: 9pt;
+  --print-detail-size: 9pt;
+  --print-cell-height: 22px;
+  --print-room-col-width: 140px;
+  --print-room-col-wide-width: 185px;
+}
+
 @layer base {
   html {
     font-family: var(--font-sans);
-    scroll-behavior: smooth;
+    color: #0f172a;
     background-color: #f3f5f8;
+    scroll-behavior: smooth;
   }
 
   h1,
@@ -25,7 +38,126 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Precision Landscape A4 Print Styles matching reference layout */
+/* Font option preview classes inside PrintCenterModal */
+.print-font-sans {
+  font-family: "Public Sans", ui-sans-serif, system-ui, sans-serif;
+}
+
+.print-font-display {
+  font-family: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+}
+
+.print-font-mono {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+.print-font-arial {
+  font-family: Arial, Helvetica, sans-serif;
+}
+
+.print-font-serif {
+  font-family: Georgia, "Times New Roman", Times, serif;
+}
+
+/* Faithful A4 Landscape Print Preview Stage inside PrintCenterModal */
+.print-preview-stage {
+  font-family: var(--print-font-family);
+  color: #0f172a;
+}
+
+.print-preview-paper {
+  width: 1040px;
+  background-color: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  padding: 24px 28px;
+  box-shadow:
+    0 10px 25px -8px rgba(15, 23, 42, 0.16),
+    0 2px 6px rgba(15, 23, 42, 0.06);
+}
+
+.print-preview-zoom-65 {
+  zoom: 0.65;
+}
+
+.print-preview-zoom-80 {
+  zoom: 0.8;
+}
+
+.print-preview-zoom-100 {
+  zoom: 1;
+}
+
+.print-preview-zoom-120 {
+  zoom: 1.2;
+}
+
+.print-preview-stage .print-sheet-title {
+  font-family: var(--print-font-family);
+  font-size: var(--print-title-size);
+  line-height: 1.25;
+}
+
+.print-preview-stage .print-sheet-subtitle {
+  font-family: var(--print-font-family);
+  font-size: var(--print-subtitle-size);
+}
+
+.print-preview-stage .print-detail-table {
+  font-family: var(--print-font-family);
+  font-size: var(--print-detail-size);
+}
+
+.print-preview-stage .timetable-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-family: var(--print-font-family);
+  font-size: var(--print-time-size);
+}
+
+.print-preview-stage .timetable-table th,
+.print-preview-stage .timetable-table td {
+  border: 1px solid #94a3b8;
+  padding: 2px 1px;
+}
+
+.print-preview-stage .timetable-room-col {
+  width: var(--print-room-col-width);
+  padding-left: 6px;
+  padding-right: 6px;
+  font-family: var(--print-font-family);
+  font-size: var(--print-font-size);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.print-preview-stage .timetable-room-col-wide {
+  width: var(--print-room-col-wide-width);
+  font-size: var(--print-font-size);
+}
+
+.print-preview-stage .print-slot-cell {
+  height: var(--print-cell-height);
+}
+
+.print-preview-stage .timetable-slot-occupied {
+  background-color: #dc2626;
+}
+
+.print-preview-stage .timetable-slot-subject-match {
+  background-color: #059669;
+}
+
+.print-preview-stage .timetable-slot-teacher-match {
+  background-color: #2563eb;
+}
+
+.print-preview-stage .timetable-slot-free {
+  background-color: #ffffff;
+}
+
+/* Precision Print Styling for Individual, Multi-Block, and Summary Grids */
 @media print {
   @page {
     size: A4 landscape;
@@ -36,6 +168,7 @@
   body {
     background: #ffffff !important;
     color: #0f172a !important;
+    font-family: var(--print-font-family) !important;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
     margin: 0 !important;
@@ -57,6 +190,7 @@
 
   body[data-print-mode="custom"] .print-sheet-root {
     display: block !important;
+    font-family: var(--print-font-family) !important;
   }
 
   .print-page-break {
@@ -64,19 +198,28 @@
     page-break-after: always;
   }
 
-  .printable-grid {
-    border: none !important;
-    border-radius: 0 !important;
-    box-shadow: none !important;
-    background: #ffffff !important;
-    padding: 0 !important;
-    margin: 0 !important;
-    overflow: visible !important;
-    break-inside: avoid;
-    page-break-inside: avoid;
+  .print-sheet-title {
+    font-family: var(--print-font-family) !important;
+    font-size: var(--print-title-size) !important;
+    line-height: 1.25 !important;
   }
 
-  /* When printing ALL grids via browser Ctrl+P, put each cuadrícula cleanly on its own page */
+  .print-sheet-subtitle {
+    font-family: var(--print-font-family) !important;
+    font-size: var(--print-subtitle-size) !important;
+  }
+
+  .print-detail-table {
+    font-family: var(--print-font-family) !important;
+    font-size: var(--print-detail-size) !important;
+  }
+
+  /* Fallback when user triggers browser Ctrl+P directly */
+  body[data-print-target="edif-p"] .printable-grid:not([data-grid-id="edif-p"]),
+  body[data-print-target="especiales"] .printable-grid:not([data-grid-id="especiales"]) {
+    display: none !important;
+  }
+
   body[data-print-target="ALL"] .printable-grid {
     break-after: page;
     page-break-after: always;
@@ -87,10 +230,15 @@
     page-break-after: auto;
   }
 
-  /* When printing a single cuadrícula via fallback target */
-  body[data-print-target="edif-p"] .printable-grid:not([data-grid-id="edif-p"]),
-  body[data-print-target="especiales"] .printable-grid:not([data-grid-id="especiales"]) {
-    display: none !important;
+  .printable-grid {
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+    overflow: visible !important;
   }
 
   .timetable-scroll-wrap {
@@ -102,26 +250,35 @@
     min-width: 0 !important;
     table-layout: fixed !important;
     border-collapse: collapse !important;
-    font-size: 8.5px !important;
+    font-family: var(--print-font-family) !important;
+    font-size: var(--print-time-size) !important;
   }
 
   .timetable-table th,
   .timetable-table td {
     border: 1px solid #94a3b8 !important;
-    height: 18px !important;
     padding: 2px 1px !important;
   }
 
   .timetable-room-col {
+    width: var(--print-room-col-width) !important;
     position: static !important;
-    width: 158px !important;
-    padding: 2px 6px !important;
-    font-size: 9px !important;
+    padding-left: 6px !important;
+    padding-right: 6px !important;
+    font-family: var(--print-font-family) !important;
+    font-size: var(--print-font-size) !important;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
+  .printable-grid[data-grid-id="especiales"] .timetable-room-col,
   .timetable-room-col-wide {
-    width: 168px !important;
-    font-size: 8.5px !important;
+    width: var(--print-room-col-wide-width) !important;
+    font-size: var(--print-font-size) !important;
+  }
+
+  .print-slot-cell {
+    height: var(--print-cell-height) !important;
   }
 
   .timetable-slot-occupied {
