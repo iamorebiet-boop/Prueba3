@@ -26,16 +26,24 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 // Hardcoded institutional WebUntis origin (UPV/EHU) — never derived from user input
-const WEBUNTIS_BASE = 'https://ehu.webuntis.com/WebUntis';
+const WEBUNTIS_ORIGIN = 'https://ehu.webuntis.com';
+const WEBUNTIS_BASE = `${WEBUNTIS_ORIGIN}/WebUntis`;
 const WEBUNTIS_PUBLIC_URL = `${WEBUNTIS_BASE}/?school=ehu`;
+const DEFAULT_SCHOOL_COOKIE = 'schoolname="_ZWh1"';
+const USER_AGENT =
+  'Mozilla/5.0 (compatible; EIB-306-Horarios/2.0; +https://ehu.webuntis.com)';
 
-const SESSION_TTL_MS = 25 * 60 * 1000;
-const DIRECTORY_TTL_MS = 6 * 60 * 60 * 1000;
-const WEEK_CACHE_TTL_MS = 15 * 60 * 1000;
-const REFRESH_COOLDOWN_MS = 15 * 1000;
-const MAX_CACHED_WEEKS = 14;
+// Tuned TTLs and resilience thresholds to prevent stale/poisoned state
+const SESSION_TTL_MS = 12 * 60 * 1000;
+const DIRECTORY_TTL_MS = 30 * 60 * 1000;
+const WEEK_CACHE_TTL_MS = 5 * 60 * 1000;
+const PARTIAL_WEEK_CACHE_TTL_MS = 45 * 1000;
+const TEACHER_CACHE_TTL_MS = 5 * 60 * 1000;
+const REFRESH_COOLDOWN_MS = 2 * 1000;
+const MAX_CACHED_WEEKS = 16;
 const MAX_CACHED_TEACHERS = 120;
-const FETCH_CONCURRENCY = 14;
+const FETCH_CONCURRENCY = 6;
+const MAX_REQUEST_ATTEMPTS = 3;
 
 interface SessionState {
   cookieHeader: string;
@@ -51,11 +59,25 @@ interface RoomDirectoryEntry {
 
 interface DirectoryState {
   roomsByName: Map<string, RoomDirectoryEntry>;
+  missingRooms: string[];
   teachersById: Map<number, TeacherInfo>;
   teachersByCode: Map<string, TeacherInfo>;
+  departmentId: number;
   formatId: number;
   lastImportTimestamp: number | null;
   fetchedAt: number;
+}
+
+interface RawWebUntisDepartment {
+  id: number;
+  name?: string;
+  longName?: string;
+}
+
+interface RawWebUntisFormat {
+  id: number;
+  name?: string;
+  longName?: string;
 }
 
 interface RawWebUntisElement {
@@ -98,6 +120,7 @@ interface WeekCacheEntry {
   weekKey: string;
   fetchedAt: number;
   syncedRooms: number;
+  failedRooms: string[];
   // dateYYYYMMDD -> roomName -> PeriodDetail[]
   byDateAndRoom: Map<string, Map<string, PeriodDetail[]>>;
 }
@@ -111,11 +134,25 @@ let sessionCache: SessionState | null = null;
 let sessionPromise: Promise<SessionState> | null = null;
 let directoryCache: DirectoryState | null = null;
 let directoryPromise: Promise<DirectoryState> | null = null;
+let lastSyncError: { message: string; at: string } | null = null;
 const weekCache = new Map<string, WeekCacheEntry>();
 const weekInFlight = new Map<string, Promise<WeekCacheEntry>>();
 const teacherWeekCache = new Map<string, TeacherWeekCacheEntry>();
 const teacherWeekInFlight = new Map<string, Promise<TeacherWeekCacheEntry>>();
 const lastManualRefresh = new Map<string, number>();
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizeMatchKey(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[._\-\s]+/g, '')
+    .trim();
+}
 
 function isValidISODate(value: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -189,7 +226,7 @@ function formatTeacherFullName(el: RawWebUntisElement): string {
   return code || String(el.id);
 }
 
-function extractCookies(response: Response): string {
+function extractSetCookiePairs(response: Response): Array<[string, string]> {
   const headersObj = response.headers as Headers & {
     getSetCookie?: () => string[];
   };
@@ -197,13 +234,34 @@ function extractCookies(response: Response): string {
     typeof headersObj.getSetCookie === 'function'
       ? headersObj.getSetCookie()
       : [response.headers.get('set-cookie') ?? ''];
-  return list
-    .filter(Boolean)
-    .map((cookie) => cookie.split(';')[0].trim())
-    .filter(Boolean)
+
+  const pairs: Array<[string, string]> = [];
+  for (const rawCookie of list) {
+    if (!rawCookie) continue;
+    const firstPart = rawCookie.split(';')[0].trim();
+    const eqIdx = firstPart.indexOf('=');
+    if (eqIdx > 0) {
+      const key = firstPart.slice(0, eqIdx).trim();
+      const val = firstPart.slice(eqIdx + 1).trim();
+      if (key && val) {
+        pairs.push([key, val]);
+      }
+    }
+  }
+  return pairs;
+}
+
+function serializeCookieJar(jar: Map<string, string>): string {
+  return Array.from(jar.entries())
+    .map(([k, v]) => `${k}=${v}`)
     .join('; ');
 }
 
+/**
+ * Acquires a fresh WebUntis public session cookie jar.
+ * Follows redirects manually so Set-Cookie headers emitted on 302 hops are never lost,
+ * and always keeps schoolname="_ZWh1" as a safeguard so public endpoints remain reachable.
+ */
 async function getSession(forceRefresh = false): Promise<SessionState> {
   if (
     !forceRefresh &&
@@ -217,71 +275,293 @@ async function getSession(forceRefresh = false): Promise<SessionState> {
   }
 
   const promise = (async (): Promise<SessionState> => {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12000);
-    try {
-      const res = await fetch(WEBUNTIS_PUBLIC_URL, {
-        method: 'GET',
-        headers: {
-          'User-Agent': 'EIB-306-Horarios/1.0',
-          Accept: 'text/html,application/xhtml+xml',
-        },
-        signal: controller.signal,
-      });
-      const cookieHeader = extractCookies(res);
-      if (!cookieHeader) {
-        throw new Error('No se pudieron obtener cookies de sesión de WebUntis.');
+    const jar = new Map<string, string>();
+    let currentUrl = WEBUNTIS_PUBLIC_URL;
+
+    for (let hop = 0; hop < 5; hop += 1) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 12000);
+      try {
+        const res = await fetch(currentUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          headers: {
+            'User-Agent': USER_AGENT,
+            Accept: 'text/html,application/xhtml+xml',
+            ...(jar.size > 0 ? { Cookie: serializeCookieJar(jar) } : {}),
+          },
+          signal: controller.signal,
+        });
+
+        for (const [k, v] of extractSetCookiePairs(res)) {
+          jar.set(k, v);
+        }
+
+        const location = res.headers.get('location');
+        if (
+          res.status >= 300 &&
+          res.status < 400 &&
+          location
+        ) {
+          const resolved = new URL(location, currentUrl);
+          // Only follow redirects within the institutional WebUntis origin
+          if (resolved.origin !== WEBUNTIS_ORIGIN) {
+            break;
+          }
+          currentUrl = resolved.toString();
+          continue;
+        }
+        break;
+      } finally {
+        clearTimeout(timeout);
       }
-      const state: SessionState = {
-        cookieHeader,
-        fetchedAt: Date.now(),
-      };
-      sessionCache = state;
-      return state;
-    } finally {
-      clearTimeout(timeout);
-      sessionPromise = null;
     }
+
+    if (!jar.has('schoolname')) {
+      jar.set('schoolname', '"_ZWh1"');
+    }
+
+    const cookieHeader =
+      serializeCookieJar(jar) || DEFAULT_SCHOOL_COOKIE;
+
+    const state: SessionState = {
+      cookieHeader,
+      fetchedAt: Date.now(),
+    };
+    sessionCache = state;
+    return state;
   })();
 
   sessionPromise = promise;
-  return promise;
+  try {
+    return await promise;
+  } finally {
+    if (sessionPromise === promise) {
+      sessionPromise = null;
+    }
+  }
 }
 
-async function fetchWebUntisJson<T>(
-  pathAndQuery: string,
-  retryAuth = true
-): Promise<T> {
-  const session = await getSession(false);
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15000);
-  try {
-    const res = await fetch(`${WEBUNTIS_BASE}${pathAndQuery}`, {
-      method: 'GET',
-      headers: {
-        Cookie: session.cookieHeader,
-        Accept: 'application/json',
-        'User-Agent': 'EIB-306-Horarios/1.0',
-      },
-      signal: controller.signal,
-    });
-    if ((res.status === 401 || res.status === 403) && retryAuth) {
-      await getSession(true);
-      return fetchWebUntisJson<T>(pathAndQuery, false);
+interface WebUntisEnvelope {
+  error?: { code?: number; message?: string } | string;
+  data?: {
+    error?: { code?: number; message?: string } | string;
+    result?: unknown;
+    elements?: unknown;
+  };
+}
+
+/**
+ * Fetches JSON from WebUntis with automatic session renewal, non-JSON HTML detection,
+ * WebUntis HTTP-200 error payload detection, and exponential backoff retries.
+ */
+async function fetchWebUntisJson<T>(pathAndQuery: string): Promise<T> {
+  let lastErr: Error | null = null;
+
+  for (let attempt = 1; attempt <= MAX_REQUEST_ATTEMPTS; attempt += 1) {
+    const forceNewSession = attempt > 1;
+    const session = await getSession(forceNewSession);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
+
+    try {
+      const res = await fetch(`${WEBUNTIS_BASE}${pathAndQuery}`, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          Cookie: session.cookieHeader,
+          Accept: 'application/json',
+          'User-Agent': USER_AGENT,
+        },
+        signal: controller.signal,
+      });
+
+      // Capture rotated cookies if WebUntis issues them on API responses
+      const rotated = extractSetCookiePairs(res);
+      if (rotated.length > 0 && sessionCache) {
+        const jar = new Map<string, string>();
+        for (const segment of sessionCache.cookieHeader.split(';')) {
+          const idx = segment.indexOf('=');
+          if (idx > 0) {
+            jar.set(segment.slice(0, idx).trim(), segment.slice(idx + 1).trim());
+          }
+        }
+        for (const [k, v] of rotated) {
+          jar.set(k, v);
+        }
+        sessionCache = {
+          cookieHeader: serializeCookieJar(jar),
+          fetchedAt: Date.now(),
+        };
+      }
+
+      if (res.status === 401 || res.status === 403 || (res.status >= 300 && res.status < 400)) {
+        sessionCache = null;
+        throw new Error(`Sesión WebUntis expirada o redirigida (HTTP ${res.status})`);
+      }
+
+      if (res.status === 429 || res.status >= 500) {
+        throw new Error(`WebUntis temporalmente no disponible (HTTP ${res.status})`);
+      }
+
+      if (!res.ok) {
+        throw new Error(`WebUntis respondió con estado HTTP ${res.status}`);
+      }
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const rawText = await res.text();
+      const trimmed = rawText.trim();
+
+      if (
+        !trimmed ||
+        trimmed.startsWith('<') ||
+        (contentType.includes('text/html') && !trimmed.startsWith('{'))
+      ) {
+        sessionCache = null;
+        throw new Error(
+          'WebUntis devolvió HTML en lugar de JSON (posible sesión caducada).'
+        );
+      }
+
+      let parsed: T & WebUntisEnvelope;
+      try {
+        parsed = JSON.parse(trimmed) as T & WebUntisEnvelope;
+      } catch {
+        sessionCache = null;
+        throw new Error('Respuesta JSON incompleta o inválida desde WebUntis.');
+      }
+
+      const envelopeError = parsed?.error ?? parsed?.data?.error;
+      if (envelopeError) {
+        sessionCache = null;
+        const errDetail =
+          typeof envelopeError === 'string'
+            ? envelopeError
+            : envelopeError.message || `código ${envelopeError.code ?? 'desconocido'}`;
+        throw new Error(`Error lógico de WebUntis: ${errDetail}`);
+      }
+
+      return parsed as T;
+    } catch (err) {
+      lastErr =
+        err instanceof Error
+          ? err
+          : new Error('Error de red al consultar WebUntis.');
+      if (attempt < MAX_REQUEST_ATTEMPTS) {
+        await sleep(300 * attempt * attempt);
+      }
+    } finally {
+      clearTimeout(timeout);
     }
-    if (!res.ok) {
-      throw new Error(`WebUntis respondió con estado HTTP ${res.status}`);
-    }
-    return (await res.json()) as T;
-  } finally {
-    clearTimeout(timeout);
   }
+
+  throw lastErr ?? new Error('No se pudo obtener respuesta válida de WebUntis.');
+}
+
+function resolveDepartmentId(
+  departments: RawWebUntisDepartment[]
+): number {
+  const exact = departments.find((d) => d.id === DEPARTMENT_ID);
+  if (exact) return exact.id;
+
+  const byCodeOrName = departments.find((d) => {
+    const text = normalizeMatchKey(`${d.name ?? ''} ${d.longName ?? ''}`);
+    return (
+      text.includes(CENTER_CODE) ||
+      (text.includes('bilbao') && text.includes('ingenier')) ||
+      (text.includes('bilbo') && text.includes('ingeniaritza'))
+    );
+  });
+  return byCodeOrName?.id ?? DEPARTMENT_ID;
+}
+
+function resolveFormatId(
+  formats: RawWebUntisFormat[],
+  selectedFormatId?: number
+): number {
+  if (formats.length === 0) {
+    return typeof selectedFormatId === 'number' && selectedFormatId > 0
+      ? selectedFormatId
+      : DEFAULT_FORMAT_ID;
+  }
+
+  const exactDefault = formats.find((f) => f.id === DEFAULT_FORMAT_ID);
+  if (exactDefault) return exactDefault.id;
+
+  const centerFormats = formats.filter((f) =>
+    `${f.name ?? ''} ${f.longName ?? ''}`.includes(CENTER_CODE)
+  );
+  if (centerFormats.length > 0) {
+    const preferredRoomFormat = centerFormats.find((f) => {
+      const key = normalizeMatchKey(`${f.name ?? ''} ${f.longName ?? ''}`);
+      return (
+        key.includes('euiti') ||
+        key.includes('aulas') ||
+        key.includes('ikasgelak') ||
+        key.includes('total')
+      );
+    });
+    return (preferredRoomFormat ?? centerFormats[0]).id;
+  }
+
+  if (
+    typeof selectedFormatId === 'number' &&
+    formats.some((f) => f.id === selectedFormatId)
+  ) {
+    return selectedFormatId;
+  }
+
+  return formats[0].id;
+}
+
+/**
+ * Resilient 4-tier room matching so minor WebUntis spacing/casing/punctuation
+ * tweaks never silently drop a room from the grid.
+ */
+function findMatchingRoomElement(
+  roomName: string,
+  elements: RawWebUntisElement[],
+  departmentId: number
+): RawWebUntisElement | undefined {
+  const inDept = (el: RawWebUntisElement) =>
+    Array.isArray(el.dids) && el.dids.includes(departmentId);
+
+  // Tier 1: Exact name inside Center 306 department
+  const exactInDept = elements.find(
+    (el) => el.name === roomName && inDept(el)
+  );
+  if (exactInDept) return exactInDept;
+
+  // Tier 2: Exact name globally
+  const exactGlobal = elements.find((el) => el.name === roomName);
+  if (exactGlobal) return exactGlobal;
+
+  // Tier 3: Normalized name (case/space/dot/accent insensitive) in dept, then global
+  const targetKey = normalizeMatchKey(roomName);
+  const normInDept = elements.find(
+    (el) => el.name && normalizeMatchKey(el.name) === targetKey && inDept(el)
+  );
+  if (normInDept) return normInDept;
+
+  const normGlobal = elements.find(
+    (el) => el.name && normalizeMatchKey(el.name) === targetKey
+  );
+  if (normGlobal) return normGlobal;
+
+  // Tier 4: Normalized longName or displayname inside Center 306 department
+  return elements.find((el) => {
+    if (!inDept(el)) return false;
+    const longKey = el.longName ? normalizeMatchKey(el.longName) : '';
+    const displayKey = el.displayname ? normalizeMatchKey(el.displayname) : '';
+    return longKey === targetKey || displayKey === targetKey;
+  });
 }
 
 async function getRoomDirectory(forceRefresh = false): Promise<DirectoryState> {
   if (
     !forceRefresh &&
     directoryCache &&
+    directoryCache.roomsByName.size > 0 &&
     Date.now() - directoryCache.fetchedAt < DIRECTORY_TTL_MS
   ) {
     return directoryCache;
@@ -291,54 +571,71 @@ async function getRoomDirectory(forceRefresh = false): Promise<DirectoryState> {
   }
 
   const promise = (async (): Promise<DirectoryState> => {
-    try {
-      const [roomsPayload, teachersPayload] = await Promise.all([
-        fetchWebUntisJson<{
-          data?: {
-            elements?: RawWebUntisElement[];
-            formats?: Array<{ id: number; name?: string }>;
-            lastImportTimestamp?: number;
-          };
-        }>('/api/public/timetable/weekly/pageconfig?type=4'),
-        fetchWebUntisJson<{
-          data?: {
-            elements?: RawWebUntisElement[];
-          };
-        }>('/api/public/timetable/weekly/pageconfig?type=2').catch(() => ({
-          data: { elements: [] },
-        })),
-      ]);
+    const [roomsPayload, teachersPayload] = await Promise.all([
+      fetchWebUntisJson<{
+        data?: {
+          elements?: RawWebUntisElement[];
+          formats?: RawWebUntisFormat[];
+          departments?: RawWebUntisDepartment[];
+          selectedFormatId?: number;
+          lastImportTimestamp?: number;
+        };
+      }>('/api/public/timetable/weekly/pageconfig?type=4'),
+      fetchWebUntisJson<{
+        data?: {
+          elements?: RawWebUntisElement[];
+        };
+      }>('/api/public/timetable/weekly/pageconfig?type=2').catch(() => ({
+        data: { elements: [] },
+      })),
+    ]);
 
-      const elements = roomsPayload.data?.elements ?? [];
-      const formats = roomsPayload.data?.formats ?? [];
-      const eibFormat = formats.find(
-        (f) => f.id === DEFAULT_FORMAT_ID || f.name?.includes(CENTER_CODE)
+    const elements = roomsPayload.data?.elements ?? [];
+    const formats = roomsPayload.data?.formats ?? [];
+    const departments = roomsPayload.data?.departments ?? [];
+
+    if (elements.length === 0) {
+      throw new Error(
+        'WebUntis devolvió un catálogo de aulas vacío en pageconfig.'
       );
-      const formatId = eibFormat?.id ?? DEFAULT_FORMAT_ID;
+    }
 
-      const roomsByName = new Map<string, RoomDirectoryEntry>();
-      for (const roomName of ALL_UNIQUE_ROOM_NAMES) {
-        const matchInDept = elements.find(
-          (el) =>
-            el.name === roomName &&
-            Array.isArray(el.dids) &&
-            el.dids.includes(DEPARTMENT_ID)
-        );
-        const fallbackMatch =
-          matchInDept ?? elements.find((el) => el.name === roomName);
-        if (fallbackMatch) {
-          roomsByName.set(roomName, {
-            id: fallbackMatch.id,
-            name: fallbackMatch.name ?? roomName,
-            longName: (fallbackMatch.longName ?? roomName).trim(),
-            capacity: fallbackMatch.capacity ?? 0,
-          });
-        }
+    const departmentId = resolveDepartmentId(departments);
+    const formatId = resolveFormatId(
+      formats,
+      roomsPayload.data?.selectedFormatId
+    );
+
+    const roomsByName = new Map<string, RoomDirectoryEntry>();
+    const missingRooms: string[] = [];
+
+    for (const roomName of ALL_UNIQUE_ROOM_NAMES) {
+      const matched = findMatchingRoomElement(roomName, elements, departmentId);
+      if (matched) {
+        roomsByName.set(roomName, {
+          id: matched.id,
+          name: matched.name ?? roomName,
+          longName: (matched.longName ?? roomName).trim(),
+          capacity: matched.capacity ?? 0,
+        });
+      } else {
+        missingRooms.push(roomName);
       }
+    }
 
-      const teachersById = new Map<number, TeacherInfo>();
-      const teachersByCode = new Map<string, TeacherInfo>();
-      for (const t of teachersPayload.data?.elements ?? []) {
+    // Never poison cache if zero rooms matched
+    if (roomsByName.size === 0) {
+      throw new Error(
+        'No se encontró ninguna de las aulas configuradas en el catálogo de WebUntis.'
+      );
+    }
+
+    const teachersById = new Map<number, TeacherInfo>();
+    const teachersByCode = new Map<string, TeacherInfo>();
+    const teacherElements = teachersPayload.data?.elements ?? [];
+
+    if (teacherElements.length > 0) {
+      for (const t of teacherElements) {
         if (t && typeof t.id === 'number' && typeof t.name === 'string') {
           const info: TeacherInfo = {
             id: t.id,
@@ -349,27 +646,51 @@ async function getRoomDirectory(forceRefresh = false): Promise<DirectoryState> {
           teachersByCode.set(info.code.toUpperCase(), info);
         }
       }
-
-      const state: DirectoryState = {
-        roomsByName,
-        teachersById,
-        teachersByCode,
-        formatId,
-        lastImportTimestamp:
-          typeof roomsPayload.data?.lastImportTimestamp === 'number'
-            ? roomsPayload.data.lastImportTimestamp
-            : null,
-        fetchedAt: Date.now(),
-      };
-      directoryCache = state;
-      return state;
-    } finally {
-      directoryPromise = null;
+    } else if (directoryCache && directoryCache.teachersById.size > 0) {
+      // Preserve last known teacher directory if the secondary teacher catalog briefly failed
+      for (const [id, info] of directoryCache.teachersById) {
+        teachersById.set(id, info);
+      }
+      for (const [code, info] of directoryCache.teachersByCode) {
+        teachersByCode.set(code, info);
+      }
     }
+
+    const state: DirectoryState = {
+      roomsByName,
+      missingRooms,
+      teachersById,
+      teachersByCode,
+      departmentId,
+      formatId,
+      lastImportTimestamp:
+        typeof roomsPayload.data?.lastImportTimestamp === 'number'
+          ? roomsPayload.data.lastImportTimestamp
+          : null,
+      fetchedAt: Date.now(),
+    };
+    directoryCache = state;
+    return state;
   })();
 
   directoryPromise = promise;
-  return promise;
+  try {
+    return await promise;
+  } catch (err) {
+    // Fallback to last known good directory if available
+    if (directoryCache && directoryCache.roomsByName.size > 0) {
+      console.warn(
+        '[WebUntis Directory Warning] Usando directorio previo tras fallo temporal:',
+        err instanceof Error ? err.message : err
+      );
+      return directoryCache;
+    }
+    throw err;
+  } finally {
+    if (directoryPromise === promise) {
+      directoryPromise = null;
+    }
+  }
 }
 
 async function mapWithConcurrency<T, R>(
@@ -409,10 +730,12 @@ function parseRoomWeeklyPeriods(
       };
     };
   }
-): Map<string, PeriodDetail[]> {
+): { valid: boolean; byDate: Map<string, PeriodDetail[]> } {
   const byDate = new Map<string, PeriodDetail[]>();
   const resultData = rawData.data?.result?.data;
-  if (!resultData) return byDate;
+  if (!resultData || typeof resultData !== 'object') {
+    return { valid: false, byDate };
+  }
 
   const elementLookup = new Map<string, RawWebUntisElement>();
   for (const el of resultData.elements ?? []) {
@@ -513,7 +836,7 @@ function parseRoomWeeklyPeriods(
   for (const [, list] of byDate) {
     list.sort((a, b) => a.startTime - b.startTime || a.endTime - b.endTime);
   }
-  return byDate;
+  return { valid: true, byDate };
 }
 
 function parseTeacherWeeklyPeriods(
@@ -618,50 +941,35 @@ function parseTeacherWeeklyPeriods(
   return byDate;
 }
 
-async function fetchWeekData(
+async function fetchRoomsForWeek(
   weekKey: string,
-  forceRefresh: boolean
-): Promise<{ entry: WeekCacheEntry; cached: boolean }> {
-  const existing = weekCache.get(weekKey);
-  const isFresh =
-    existing && Date.now() - existing.fetchedAt < WEEK_CACHE_TTL_MS;
+  directory: DirectoryState,
+  previousEntry?: WeekCacheEntry
+): Promise<{
+  byDateAndRoom: Map<string, Map<string, PeriodDetail[]>>;
+  syncedRooms: number;
+  failedRooms: string[];
+}> {
+  const roomsToFetch = ALL_UNIQUE_ROOM_NAMES.map((name) => ({
+    name,
+    entry: directory.roomsByName.get(name),
+  }));
 
-  if (!forceRefresh && isFresh) {
-    return { entry: existing, cached: true };
-  }
+  const byDateAndRoom = new Map<string, Map<string, PeriodDetail[]>>();
+  const failedRooms: string[] = [];
+  let syncedRooms = 0;
 
-  if (forceRefresh && existing) {
-    const lastRefresh = lastManualRefresh.get(weekKey) ?? 0;
-    if (Date.now() - lastRefresh < REFRESH_COOLDOWN_MS) {
-      return { entry: existing, cached: true };
-    }
-    lastManualRefresh.set(weekKey, Date.now());
-  }
+  await mapWithConcurrency(
+    roomsToFetch,
+    FETCH_CONCURRENCY,
+    async ({ name, entry }) => {
+      if (!entry) {
+        failedRooms.push(name);
+        return;
+      }
 
-  const inFlight = weekInFlight.get(weekKey);
-  if (inFlight) {
-    const entry = await inFlight;
-    return { entry, cached: false };
-  }
-
-  const fetchPromise = (async (): Promise<WeekCacheEntry> => {
-    const directory = await getRoomDirectory(false);
-    const roomsToFetch = ALL_UNIQUE_ROOM_NAMES.map((name) => ({
-      name,
-      entry: directory.roomsByName.get(name),
-    })).filter(
-      (item): item is { name: string; entry: RoomDirectoryEntry } =>
-        Boolean(item.entry)
-    );
-
-    const byDateAndRoom = new Map<string, Map<string, PeriodDetail[]>>();
-    let syncedRooms = 0;
-
-    await mapWithConcurrency(
-      roomsToFetch,
-      FETCH_CONCURRENCY,
-      async ({ name, entry }) => {
-        const query = `/api/public/timetable/weekly/data?elementType=4&elementId=${entry.id}&date=${encodeURIComponent(weekKey)}&formatId=${directory.formatId}`;
+      const query = `/api/public/timetable/weekly/data?elementType=4&elementId=${entry.id}&date=${encodeURIComponent(weekKey)}&formatId=${directory.formatId}`;
+      try {
         const raw = await fetchWebUntisJson<{
           data?: {
             result?: {
@@ -672,9 +980,14 @@ async function fetchWeekData(
             };
           };
         }>(query);
+
+        const parsed = parseRoomWeeklyPeriods(entry.id, directory, raw);
+        if (!parsed.valid) {
+          throw new Error(`Estructura semanal vacía para ${name}`);
+        }
+
         syncedRooms += 1;
-        const roomByDate = parseRoomWeeklyPeriods(entry.id, directory, raw);
-        for (const [dateKey, periods] of roomByDate) {
+        for (const [dateKey, periods] of parsed.byDate) {
           let dateMap = byDateAndRoom.get(dateKey);
           if (!dateMap) {
             dateMap = new Map<string, PeriodDetail[]>();
@@ -682,14 +995,130 @@ async function fetchWeekData(
           }
           dateMap.set(name, periods);
         }
+      } catch (roomErr) {
+        failedRooms.push(name);
+        console.warn(
+          `[WebUntis Room Sync Warning] Fallo en ${name} (id=${entry.id}):`,
+          roomErr instanceof Error ? roomErr.message : roomErr
+        );
+        // Preserve previous valid periods for this specific room if available
+        if (previousEntry) {
+          for (const [dateKey, prevDateMap] of previousEntry.byDateAndRoom) {
+            const prevPeriods = prevDateMap.get(name);
+            if (prevPeriods) {
+              let dateMap = byDateAndRoom.get(dateKey);
+              if (!dateMap) {
+                dateMap = new Map<string, PeriodDetail[]>();
+                byDateAndRoom.set(dateKey, dateMap);
+              }
+              dateMap.set(name, prevPeriods);
+            }
+          }
+        }
       }
-    );
+    }
+  );
+
+  return { byDateAndRoom, syncedRooms, failedRooms };
+}
+
+function clearTeacherCacheForWeek(weekKey: string): void {
+  const suffix = `:${weekKey}`;
+  for (const key of teacherWeekCache.keys()) {
+    if (key.endsWith(suffix)) {
+      teacherWeekCache.delete(key);
+    }
+  }
+}
+
+async function fetchWeekData(
+  weekKey: string,
+  forceRefresh: boolean
+): Promise<{
+  entry: WeekCacheEntry;
+  directory: DirectoryState;
+  cached: boolean;
+  staleFallback: boolean;
+}> {
+  const existing = weekCache.get(weekKey);
+  const effectiveTtl =
+    existing && existing.failedRooms.length > 0
+      ? PARTIAL_WEEK_CACHE_TTL_MS
+      : WEEK_CACHE_TTL_MS;
+  const isFresh =
+    Boolean(existing) && Date.now() - existing!.fetchedAt < effectiveTtl;
+
+  if (!forceRefresh && isFresh && directoryCache) {
+    return {
+      entry: existing!,
+      directory: directoryCache,
+      cached: true,
+      staleFallback: false,
+    };
+  }
+
+  if (forceRefresh && existing && directoryCache) {
+    const lastRefresh = lastManualRefresh.get(weekKey) ?? 0;
+    if (Date.now() - lastRefresh < REFRESH_COOLDOWN_MS) {
+      return {
+        entry: existing,
+        directory: directoryCache,
+        cached: true,
+        staleFallback: false,
+      };
+    }
+    lastManualRefresh.set(weekKey, Date.now());
+  }
+
+  if (forceRefresh) {
+    clearTeacherCacheForWeek(weekKey);
+  }
+
+  const inFlight = weekInFlight.get(weekKey);
+  if (inFlight && !forceRefresh) {
+    const entry = await inFlight;
+    const directory = await getRoomDirectory(false);
+    return { entry, directory, cached: false, staleFallback: false };
+  }
+
+  let resolvedDirectory: DirectoryState | null = null;
+
+  const fetchPromise = (async (): Promise<WeekCacheEntry> => {
+    // Always refresh directory on explicit forceRefresh so new WebUntis imports,
+    // room IDs, formatId, teachers, and lastImportTimestamp are picked up immediately.
+    let directory = await getRoomDirectory(forceRefresh);
+    let result = await fetchRoomsForWeek(weekKey, directory, existing);
+
+    // Self-healing: if too many rooms failed with a cached directory (e.g. WebUntis
+    // re-imported data and shifted elementIds/formatId), force-renew session + directory and retry once.
+    const failureRatio =
+      ALL_UNIQUE_ROOM_NAMES.length > 0
+        ? result.failedRooms.length / ALL_UNIQUE_ROOM_NAMES.length
+        : 0;
+    if (!forceRefresh && failureRatio > 0.2) {
+      console.warn(
+        `[WebUntis Self-Heal] ${result.failedRooms.length}/${ALL_UNIQUE_ROOM_NAMES.length} aulas fallaron; renovando sesión y catálogo...`
+      );
+      sessionCache = null;
+      directory = await getRoomDirectory(true);
+      result = await fetchRoomsForWeek(weekKey, directory, existing);
+    }
+
+    if (result.syncedRooms === 0) {
+      throw new Error(
+        'No se pudo sincronizar ninguna aula desde WebUntis en este intento.'
+      );
+    }
+
+    resolvedDirectory = directory;
+    lastSyncError = null;
 
     const cacheEntry: WeekCacheEntry = {
       weekKey,
       fetchedAt: Date.now(),
-      syncedRooms,
-      byDateAndRoom,
+      syncedRooms: result.syncedRooms,
+      failedRooms: result.failedRooms,
+      byDateAndRoom: result.byDateAndRoom,
     };
 
     if (weekCache.size >= MAX_CACHED_WEEKS && !weekCache.has(weekKey)) {
@@ -712,30 +1141,51 @@ async function fetchWeekData(
   weekInFlight.set(weekKey, fetchPromise);
   try {
     const entry = await fetchPromise;
-    return { entry, cached: false };
+    const directory = resolvedDirectory ?? (await getRoomDirectory(false));
+    return { entry, directory, cached: false, staleFallback: false };
   } catch (err) {
-    if (existing) {
-      return { entry: existing, cached: true };
+    lastSyncError = {
+      message: err instanceof Error ? err.message : String(err),
+      at: new Date().toISOString(),
+    };
+    if (existing && directoryCache) {
+      console.warn(
+        '[WebUntis Fallback] Sirviendo última copia válida tras error:',
+        lastSyncError.message
+      );
+      return {
+        entry: existing,
+        directory: directoryCache,
+        cached: true,
+        staleFallback: true,
+      };
     }
     throw err;
   } finally {
-    weekInFlight.delete(weekKey);
+    if (weekInFlight.get(weekKey) === fetchPromise) {
+      weekInFlight.delete(weekKey);
+    }
   }
 }
 
 async function fetchTeacherWeekData(
   teacherId: number,
   weekKey: string,
-  directory: DirectoryState
+  directory: DirectoryState,
+  forceRefresh = false
 ): Promise<TeacherWeekCacheEntry> {
   const cacheKey = `${teacherId}:${weekKey}`;
   const existing = teacherWeekCache.get(cacheKey);
-  if (existing && Date.now() - existing.fetchedAt < WEEK_CACHE_TTL_MS) {
+  if (
+    !forceRefresh &&
+    existing &&
+    Date.now() - existing.fetchedAt < TEACHER_CACHE_TTL_MS
+  ) {
     return existing;
   }
 
   const inFlight = teacherWeekInFlight.get(cacheKey);
-  if (inFlight) {
+  if (inFlight && !forceRefresh) {
     return inFlight;
   }
 
@@ -775,7 +1225,9 @@ async function fetchTeacherWeekData(
   try {
     return await promise;
   } finally {
-    teacherWeekInFlight.delete(cacheKey);
+    if (teacherWeekInFlight.get(cacheKey) === promise) {
+      teacherWeekInFlight.delete(cacheKey);
+    }
   }
 }
 
@@ -820,7 +1272,8 @@ function buildDayResponse(
   isoDate: string,
   weekEntry: WeekCacheEntry,
   directory: DirectoryState,
-  cached: boolean
+  cached: boolean,
+  staleFallback: boolean
 ): DayTimetableResponse {
   const dateCompact = isoDate.replaceAll('-', '');
   const roomMap = weekEntry.byDateAndRoom.get(dateCompact);
@@ -881,6 +1334,10 @@ function buildDayResponse(
     };
   });
 
+  const missingRooms = Array.from(
+    new Set([...directory.missingRooms, ...weekEntry.failedRooms])
+  );
+
   return {
     date: isoDate,
     weekKey: weekEntry.weekKey,
@@ -892,6 +1349,9 @@ function buildDayResponse(
     syncedRooms: weekEntry.syncedRooms,
     totalRooms: ALL_UNIQUE_ROOM_NAMES.length,
     cached,
+    staleFallback,
+    missingRooms,
+    resolvedFormatId: directory.formatId,
     weekSummary: buildWeekSummary(weekEntry),
     grids,
   };
@@ -899,10 +1359,55 @@ function buildDayResponse(
 
 async function startServer(): Promise<void> {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, center: CENTER_CODE });
+  app.get('/api/health', async (req, res) => {
+    const checkLive = req.query.check === 'live';
+    if (checkLive) {
+      try {
+        const dir = await getRoomDirectory(true);
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          center: CENTER_CODE,
+          liveCheck: true,
+          mappedRooms: dir.roomsByName.size,
+          totalRooms: ALL_UNIQUE_ROOM_NAMES.length,
+          missingRooms: dir.missingRooms,
+          departmentId: dir.departmentId,
+          formatId: dir.formatId,
+          lastImportTimestamp: dir.lastImportTimestamp,
+          cachedWeeks: weekCache.size,
+        });
+        return;
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          center: CENTER_CODE,
+          liveCheck: true,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Error comprobando conexión en vivo con WebUntis.',
+        });
+        return;
+      }
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      center: CENTER_CODE,
+      directoryLoaded: Boolean(directoryCache),
+      mappedRooms: directoryCache?.roomsByName.size ?? 0,
+      totalRooms: ALL_UNIQUE_ROOM_NAMES.length,
+      missingRooms: directoryCache?.missingRooms ?? [],
+      departmentId: directoryCache?.departmentId ?? DEPARTMENT_ID,
+      formatId: directoryCache?.formatId ?? DEFAULT_FORMAT_ID,
+      lastImportTimestamp: directoryCache?.lastImportTimestamp ?? null,
+      cachedWeeks: weekCache.size,
+      lastSyncError,
+    });
   });
 
   app.get('/api/timetable', async (req, res) => {
@@ -920,17 +1425,15 @@ async function startServer(): Promise<void> {
 
     try {
       const weekKey = getMondayKey(rawDate);
-      const [directory, weekResult] = await Promise.all([
-        getRoomDirectory(false),
-        fetchWeekData(weekKey, forceRefresh),
-      ]);
+      const weekResult = await fetchWeekData(weekKey, forceRefresh);
       const responsePayload = buildDayResponse(
         rawDate,
         weekResult.entry,
-        directory,
-        weekResult.cached
+        weekResult.directory,
+        weekResult.cached,
+        weekResult.staleFallback
       );
-      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Cache-Control', 'no-store, max-age=0');
       res.json(responsePayload);
     } catch (err) {
       const message =
@@ -950,6 +1453,7 @@ async function startServer(): Promise<void> {
       typeof req.query.date === 'string' ? req.query.date.trim() : '';
     const rawTeacherId =
       typeof req.query.teacherId === 'string' ? req.query.teacherId.trim() : '';
+    const forceRefresh = req.query.refresh === '1' || req.query.force === '1';
     const teacherId = Number(rawTeacherId);
 
     if (!isValidISODate(rawDate)) {
@@ -964,7 +1468,12 @@ async function startServer(): Promise<void> {
     try {
       const weekKey = getMondayKey(rawDate);
       const directory = await getRoomDirectory(false);
-      const weekData = await fetchTeacherWeekData(teacherId, weekKey, directory);
+      const weekData = await fetchTeacherWeekData(
+        teacherId,
+        weekKey,
+        directory,
+        forceRefresh
+      );
       const dateCompact = rawDate.replaceAll('-', '');
       const sessions = weekData.byDate.get(dateCompact) ?? [];
       const teacher = directory.teachersById.get(teacherId) ?? {
@@ -978,7 +1487,7 @@ async function startServer(): Promise<void> {
         teacher,
         sessions,
       };
-      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Cache-Control', 'no-store, max-age=0');
       res.json(payload);
     } catch (err) {
       const message =
@@ -1009,6 +1518,20 @@ async function startServer(): Promise<void> {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`EIB 306 Horarios server running on http://0.0.0.0:${PORT}`);
+    // Pre-warm WebUntis session & room directory in background so first load is fast
+    // and any configuration mismatch is caught immediately in server logs.
+    getRoomDirectory(false)
+      .then((dir) => {
+        console.log(
+          `[WebUntis Ready] Centro ${CENTER_CODE} · ${dir.roomsByName.size}/${ALL_UNIQUE_ROOM_NAMES.length} aulas mapeadas (dept=${dir.departmentId}, format=${dir.formatId})`
+        );
+      })
+      .catch((err) => {
+        console.warn(
+          '[WebUntis Warmup Warning]',
+          err instanceof Error ? err.message : err
+        );
+      });
   });
 }
 

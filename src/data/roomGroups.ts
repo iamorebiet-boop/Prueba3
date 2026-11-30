@@ -204,6 +204,9 @@ export interface DayTimetableResponse {
   syncedRooms: number;
   totalRooms: number;
   cached: boolean;
+  staleFallback?: boolean;
+  missingRooms?: string[];
+  resolvedFormatId?: number;
   weekSummary: WeekDaySummary[];
   grids: GridDaySchedule[];
 }

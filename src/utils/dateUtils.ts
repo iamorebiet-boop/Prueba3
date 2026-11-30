@@ -189,6 +189,7 @@ export function formatSyncTime(isoTimestamp: string | null): string {
       timeZone: 'Europe/Madrid',
       hour: '2-digit',
       minute: '2-digit',
+      second: '2-digit',
     }).format(new Date(isoTimestamp));
   } catch {
     return '—';

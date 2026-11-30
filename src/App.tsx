@@ -132,6 +132,7 @@ export default function App() {
   );
 
   const abortRef = useRef<AbortController | null>(null);
+  const lastSuccessfulFetchRef = useRef<number>(0);
 
   // Sync URL query param (?date=YYYY-MM-DD)
   useEffect(() => {
@@ -176,19 +177,50 @@ export default function App() {
 
     setIsLoading(true);
     setErrorMsg(null);
-    try {
+
+    const requestOnce = async (): Promise<DayTimetableResponse> => {
       const qs = new URLSearchParams({ date: dateIso });
-      if (force) qs.set('refresh', '1');
+      if (force) {
+        qs.set('refresh', '1');
+        qs.set('_ts', String(Date.now()));
+      }
       const res = await fetch(`/api/timetable?${qs.toString()}`, {
         signal: controller.signal,
         cache: 'no-store',
+        headers: { Accept: 'application/json' },
       });
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.includes('application/json')) {
+        throw new Error(
+          `El servidor devolvió una respuesta inesperada (HTTP ${res.status}).`
+        );
+      }
+
       const data = (await res.json()) as DayTimetableResponse & {
         error?: string;
       };
       if (!res.ok) {
         throw new Error(data.error || `Error HTTP ${res.status}`);
       }
+      return data;
+    };
+
+    try {
+      let data: DayTimetableResponse;
+      try {
+        data = await requestOnce();
+      } catch (firstErr) {
+        if (firstErr instanceof DOMException && firstErr.name === 'AbortError') {
+          return;
+        }
+        // Automatic single retry after 1.2s for transient network/502 blips
+        await new Promise((resolve) => window.setTimeout(resolve, 1200));
+        if (controller.signal.aborted) return;
+        data = await requestOnce();
+      }
+
+      lastSuccessfulFetchRef.current = Date.now();
       setTimetable(data);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -215,6 +247,33 @@ export default function App() {
     }, AUTO_REFRESH_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, [autoRefresh, selectedDate, fetchTimetable]);
+
+  // Auto-recover when returning to the tab after sleep/inactivity or regaining internet
+  useEffect(() => {
+    const handleVisibilityOrOnline = () => {
+      if (document.visibilityState === 'hidden') return;
+      const freshToday = getTodayMadridISO();
+      setNowMinutes(getCurrentMadridMinutes());
+      if (freshToday !== todayIso) {
+        setTodayIso(freshToday);
+        setSelectedDate((current) =>
+          current === todayIso ? freshToday : current
+        );
+      }
+      if (!autoRefresh) return;
+      const elapsed = Date.now() - lastSuccessfulFetchRef.current;
+      if (elapsed > 2 * 60 * 1000) {
+        fetchTimetable(selectedDate, true);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityOrOnline);
+    window.addEventListener('online', handleVisibilityOrOnline);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityOrOnline);
+      window.removeEventListener('online', handleVisibilityOrOnline);
+    };
+  }, [autoRefresh, selectedDate, todayIso, fetchTimetable]);
 
   // Keyboard navigation: Left/Right arrows move day by day
   useEffect(() => {
@@ -1052,6 +1111,37 @@ export default function App() {
               </div>
             )}
 
+            {/* Partial / Stale Fallback Notice */}
+            {!errorMsg &&
+              timetable &&
+              (timetable.staleFallback ||
+                timetable.syncedRooms < timetable.totalRooms) && (
+                <div
+                  role="status"
+                  className="no-print bg-amber-50 border border-amber-200 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>
+                      {timetable.staleFallback
+                        ? 'WebUntis no respondió temporalmente; se muestra la última copia sincronizada.'
+                        : `Sincronización parcial con WebUntis (${timetable.syncedRooms}/${timetable.totalRooms} aulas).`}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => fetchTimetable(selectedDate, true)}
+                    disabled={isLoading}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-950 bg-amber-100 hover:bg-amber-200 disabled:opacity-60 rounded-lg cursor-pointer whitespace-nowrap"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`}
+                    />
+                    <span>Reintentar ahora</span>
+                  </button>
+                </div>
+              )}
+
             {/* Populated Grids */}
             {timetable && filteredGrids.length > 0 && (
               <div
@@ -1064,6 +1154,7 @@ export default function App() {
                     key={grid.id}
                     grid={grid}
                     dateIso={timetable.date}
+                    syncVersion={timetable.lastUpdated}
                     currentSlotIndex={currentSlotIndex}
                     highlightedSlotIndex={freeAtSlot}
                     subjectQuery={subjectQuery}

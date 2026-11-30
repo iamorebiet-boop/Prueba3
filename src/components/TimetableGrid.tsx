@@ -28,6 +28,7 @@ import {
 interface TimetableGridProps {
   grid: GridDaySchedule;
   dateIso: string;
+  syncVersion?: string;
   currentSlotIndex: number | null;
   highlightedSlotIndex: number | null;
   subjectQuery: string;
@@ -44,8 +45,12 @@ interface SelectedCell {
   details: PeriodDetail[];
 }
 
-// Client-side cache for fetched daily teacher schedules to avoid duplicate network calls
-const teacherScheduleClientCache = new Map<string, TeacherScheduleResponse>();
+// Client-side cache with 5-minute TTL and syncVersion key so manual refreshes never serve stale teacher data
+const TEACHER_CLIENT_CACHE_TTL_MS = 5 * 60 * 1000;
+const teacherScheduleClientCache = new Map<
+  string,
+  { data: TeacherScheduleResponse; fetchedAt: number }
+>();
 
 function getSlotDetails(
   room: RoomDaySchedule,
@@ -124,6 +129,7 @@ function formatDuration(minutes: number): string {
 export function TimetableGrid({
   grid,
   dateIso,
+  syncVersion,
   currentSlotIndex,
   highlightedSlotIndex,
   subjectQuery,
@@ -194,10 +200,13 @@ export function TimetableGrid({
       return;
     }
 
-    const cacheKey = `${selectedTeacherId}:${dateIso}`;
+    const cacheKey = `${selectedTeacherId}:${dateIso}:${syncVersion ?? ''}`;
     const cached = teacherScheduleClientCache.get(cacheKey);
-    if (cached) {
-      setTeacherSchedule(cached);
+    if (
+      cached &&
+      Date.now() - cached.fetchedAt < TEACHER_CLIENT_CACHE_TTL_MS
+    ) {
+      setTeacherSchedule(cached.data);
       setTeacherLoading(false);
       setTeacherError(null);
       return;
@@ -213,15 +222,26 @@ export function TimetableGrid({
     });
     fetch(`/api/teacher-schedule?${qs.toString()}`, {
       signal: controller.signal,
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
     })
       .then(async (res) => {
+        const contentType = (
+          res.headers.get('content-type') || ''
+        ).toLowerCase();
+        if (!contentType.includes('application/json')) {
+          throw new Error(`Respuesta no válida (HTTP ${res.status})`);
+        }
         const data = (await res.json()) as TeacherScheduleResponse & {
           error?: string;
         };
         if (!res.ok) {
           throw new Error(data.error || `Error HTTP ${res.status}`);
         }
-        teacherScheduleClientCache.set(cacheKey, data);
+        teacherScheduleClientCache.set(cacheKey, {
+          data,
+          fetchedAt: Date.now(),
+        });
         setTeacherSchedule(data);
       })
       .catch((err) => {
@@ -235,7 +255,7 @@ export function TimetableGrid({
       });
 
     return () => controller.abort();
-  }, [selectedTeacherId, dateIso]);
+  }, [selectedTeacherId, dateIso, syncVersion]);
 
   const webUntisDateHeader = formatWebUntisDayHeader(dateIso);
   const occupancyPct =
