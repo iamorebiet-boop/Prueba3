@@ -54,18 +54,6 @@ type ActiveGridFilter = 'ALL' | RoomGroupId;
 
 const AUTO_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 
-function getInitialDateFromUrl(fallbackIso: string): string {
-  try {
-    const param = new URLSearchParams(window.location.search).get('date');
-    if (param && /^\d{4}-\d{2}-\d{2}$/.test(param)) {
-      return param;
-    }
-  } catch {
-    // ignore URL errors
-  }
-  return fallbackIso;
-}
-
 function detailMatchesTeacherQuery(
   detail: PeriodDetail,
   normalizedTeacher: string
@@ -102,7 +90,7 @@ function detailMatchesSubjectQuery(
 export default function App() {
   const [todayIso, setTodayIso] = useState<string>(() => getTodayMadridISO());
   const [selectedDate, setSelectedDate] = useState<string>(() =>
-    getInitialDateFromUrl(getTodayMadridISO())
+    getTodayMadridISO()
   );
   const [activeGrid, setActiveGrid] = useState<ActiveGridFilter>('ALL');
   const [roomQuery, setRoomQuery] = useState<string>('');
@@ -134,16 +122,18 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
   const lastSuccessfulFetchRef = useRef<number>(0);
 
-  // Sync URL query param (?date=YYYY-MM-DD)
+  // Clean up any stale ?date= query param so reloads/bookmarks always open on the current day
   useEffect(() => {
     try {
       const url = new URL(window.location.href);
-      url.searchParams.set('date', selectedDate);
-      window.history.replaceState({}, '', url.toString());
+      if (url.searchParams.has('date')) {
+        url.searchParams.delete('date');
+        window.history.replaceState({}, '', url.toString());
+      }
     } catch {
       // ignore history errors
     }
-  }, [selectedDate]);
+  }, []);
 
   // Keep current time & midnight day rollover fresh
   useEffect(() => {
